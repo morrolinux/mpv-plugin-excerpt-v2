@@ -40,7 +40,7 @@ wget -O ~/.config/mpv/scripts/excerpt.lua "https://raw.githubusercontent.com/mor
 
 ## Requirements for HW encoding using the GPU
 
-- `ffprobe` needed for FAST profile reliable cut
+- `ffprobe` needed for FAST profile reliable cut (set `USE_FFPROBE = false` to ignore this)
 - `pciutils` needed for auto-selection of GPU encoder
 - `cuda` if you're using an NVIDIA GPU or
 - `intel-vaapi-driver`, `intel-media-driver` or any other appropriate package depending on your model, if you're using an INTEL GPU. See [this page](https://wiki.archlinux.org/title/Hardware_video_acceleration) for more info.

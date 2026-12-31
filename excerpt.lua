@@ -18,6 +18,9 @@
 
 utils = require 'mp.utils'
 
+-- if not wanted, disable here
+USE_FFPROBE = true
+
 excerpt_begin = 0.0
 excerpt_end   = mp.get_property_native("length")
 if excerpt_end == nil or excerpt_end == "none" then
@@ -62,12 +65,17 @@ end
 -- range marking
 
 keyframe_times = {}
-keyframes_status = "idle" -- "idle", "loading", "ready", "error"
+keyframes_status = "idle" -- "idle", "loading", "ready", "error", "disabled"
 local ffprobe_command_id
+local marked_begin, marked_end -- positions marked by the user, never aligned (nil = not set)
 
 -- start an async command that loads the timestamp of keyframes used for markers alignment
 local function excerpt_load_keyframes()
 	keyframe_times = {}
+	if not USE_FFPROBE then
+		keyframes_status = "disabled"
+		return
+	end
 	keyframes_status = "loading"
 
 	local path = mp.get_property_native("path")
@@ -91,7 +99,8 @@ local function excerpt_load_keyframes()
 
 		if not success or not res or res.status ~= 0 or not res.stdout then
 			keyframes_status = "error"
-			mp.msg.log("error", "excerpt: ffprobe non è riuscito: " ..
+			mp.osd_message("ffprobe: " .. keyframes_status, 3)
+			mp.msg.log("error", "excerpt: ffprobe failed: " ..
 				tostring(err or (res and res.stderr)))
 			return
 		end
@@ -99,7 +108,8 @@ local function excerpt_load_keyframes()
 		local ok, data = pcall(utils.parse_json, res.stdout)
 		if not ok or not data or not data.frames then
 			keyframes_status = "error"
-			mp.msg.log("error", "excerpt: risposta JSON di ffprobe non valida")
+			mp.osd_message("ffprobe: " .. keyframes_status, 3)
+			mp.msg.log("error", "excerpt: ffprobe JSON response not valid")
 			return
 		end
 
@@ -112,8 +122,9 @@ local function excerpt_load_keyframes()
 
 		table.sort(keyframe_times)
 		keyframes_status = "ready"
+		excerpt_update_markers()
 		mp.osd_message("ffprobe: "  .. keyframes_status, 3)
-		mp.msg.log("info", "excerpt: caricati " .. #keyframe_times .. " keyframe")
+		mp.msg.log("info", "excerpt: loaded " .. #keyframe_times .. " keyframe")
 	end)
 end
 
@@ -142,28 +153,63 @@ local function excerpt_snap_to_next_keyframe(t)
 	return t
 end
 
-function excerpt_mark_begin_handler() 
-	local pt = mp.get_property_native("playback-time")
-	if pt == nil or pt == "none" then
-		pt = 0.0
-	else
-        pt = excerpt_snap_to_previous_keyframe(pt)
+local function excerpt_is_fast_profile()
+	local profile = ffmpeg_profiles[export_profile_idx]
+	return profile ~= nil and profile[1] == "FAST"
+end
+
+-- effective range from the marked positions and show it as chapters
+function excerpt_update_markers()
+	if not marked_begin and not marked_end then
+		return
 	end
 
-    local all_chapters = mp.get_property_native("chapter-list")
+	excerpt_begin = marked_begin or 0.0
+	excerpt_end = marked_end or excerpt_begin
+
+	-- only FAST cuts on keyframes; an empty range must stay empty, aligning it would widen it to a whole GOP
+	if excerpt_is_fast_profile() and keyframes_status == "ready" and marked_begin ~= marked_end then
+		if marked_begin then
+			excerpt_begin = excerpt_snap_to_previous_keyframe(marked_begin)
+		end
+		excerpt_end = marked_end and excerpt_snap_to_next_keyframe(marked_end) or excerpt_begin
+	end
+
+	local all_chapters = mp.get_property_native("chapter-list")
 	-- table.remove(all_chapters,2) -- TODO find an elegant way to do this without breaking on different lua versions
 	all_chapters[1] = {
 		title = "in",
-		time = pt
+		time = excerpt_begin
 	}
+	if marked_end then
+		all_chapters[2] = {
+			title = "out",
+			time = excerpt_end
+		}
+	end
 	mp.set_property_native("chapter-list", all_chapters)
- 
-	excerpt_begin = pt
-	if excerpt_begin > excerpt_end then
-		excerpt_end = excerpt_begin
+end
+
+local function excerpt_marker_message(name)
+	if excerpt_is_fast_profile() and keyframes_status == "loading" then
+		return name .. " point set (will be aligned when ffprobe is done)."
+	end
+	return name .. " point set."
+end
+
+function excerpt_mark_begin_handler()
+	local pt = mp.get_property_native("playback-time")
+	if pt == nil or pt == "none" then
+		pt = 0.0
 	end
 
-	local message = "IN point set."
+	marked_begin = pt
+	if marked_end and marked_end < marked_begin then
+		marked_end = marked_begin
+	end
+	excerpt_update_markers()
+
+	local message = excerpt_marker_message("IN")
 	mp.msg.log("info", message)
 	mp.osd_message(message, 5)
 
@@ -176,24 +222,16 @@ function excerpt_mark_begin_handler()
 function excerpt_mark_end_handler() 
 	local pt = mp.get_property_native("playback-time")
 	if pt == nil or pt == "none" then
-		pt = mp.get_property_native("length")
-    else
-        pt = excerpt_snap_to_next_keyframe(pt)
+		pt = mp.get_property_native("duration") or 0.0
 	end
 
-    local all_chapters = mp.get_property_native("chapter-list")
-	all_chapters[2] = {
-		title = "out",
-		time = pt
-	}
-	mp.set_property_native("chapter-list", all_chapters)
-	
-	excerpt_end = pt
-	if excerpt_end < excerpt_begin then
-		excerpt_begin = excerpt_end
+	marked_end = pt
+	if marked_begin and marked_begin > marked_end then
+		marked_begin = marked_end
 	end
+	excerpt_update_markers()
 
-	local message = "OUT point set."
+	local message = excerpt_marker_message("OUT")
 	mp.msg.log("info", message)
 	mp.osd_message(message, 5)
 end
@@ -219,6 +257,7 @@ end
 
 function excerpt_encoding_toggle_handler() 
 	export_profile_idx = (export_profile_idx % #ffmpeg_profiles) + 1
+	excerpt_update_markers()
 	mp.osd_message("Export profile: " .. ffmpeg_profiles[export_profile_idx][1], 3)
 end
 
@@ -229,11 +268,14 @@ function excerpt_write_handler()
 		return
 	end
 
-	if keyframes_status == "loading" then
-		mp.osd_message("ffprobe analysis still running: retry later...", 3)
-		return
-	elseif keyframes_status ~= "ready" then
-		mp.osd_message("ffprobe analysis NOT AVAILABLE: " .. keyframes_status, 3)
+	-- only FAST depends on keyframes
+	if excerpt_is_fast_profile() then
+		if keyframes_status == "loading" then
+			mp.osd_message("ffprobe analysis still running: retry later...", 3)
+			return
+		elseif keyframes_status ~= "ready" and keyframes_status ~= "disabled" then
+			mp.osd_message("ffprobe analysis NOT AVAILABLE: " .. keyframes_status, 3)
+		end
 	end
 
 	dstname = get_destination_filename()
