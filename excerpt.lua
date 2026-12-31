@@ -58,12 +58,96 @@ function excerpt_check_intel_board( installed_gpus_string )
 	end
 	return false
 end
+
 -- range marking
 
+keyframe_times = {}
+keyframes_status = "idle" -- "idle", "loading", "ready", "error"
+local ffprobe_command_id
+
+-- start an async command that loads the timestamp of keyframes used for markers alignment
+local function excerpt_load_keyframes()
+	keyframe_times = {}
+	keyframes_status = "loading"
+
+	local path = mp.get_property_native("path")
+	if not path or path == "" then
+		keyframes_status = "error"
+		return
+	end
+
+	ffprobe_command_id = mp.command_native_async({
+		name = "subprocess",
+		args = {
+			"ffprobe", "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
+			"-show_frames", "-show_entries", "frame=best_effort_timestamp_time", "-of", "json",
+			tostring(path)
+		},
+		capture_stdout = true,
+		capture_stderr = true,
+		playback_only = false
+	}, function(success, res, err)
+		ffprobe_command_id = nil
+
+		if not success or not res or res.status ~= 0 or not res.stdout then
+			keyframes_status = "error"
+			mp.msg.log("error", "excerpt: ffprobe non è riuscito: " ..
+				tostring(err or (res and res.stderr)))
+			return
+		end
+
+		local ok, data = pcall(utils.parse_json, res.stdout)
+		if not ok or not data or not data.frames then
+			keyframes_status = "error"
+			mp.msg.log("error", "excerpt: risposta JSON di ffprobe non valida")
+			return
+		end
+
+		for _, frame in ipairs(data.frames) do
+			local t = tonumber(frame.best_effort_timestamp_time)
+			if t then
+				table.insert(keyframe_times, t)
+			end
+		end
+
+		table.sort(keyframe_times)
+		keyframes_status = "ready"
+		mp.osd_message("ffprobe: "  .. keyframes_status, 3)
+		mp.msg.log("info", "excerpt: caricati " .. #keyframe_times .. " keyframe")
+	end)
+end
+
+local function excerpt_snap_to_previous_keyframe(t)
+	local snapped = 0.0
+	for _, kt in ipairs(keyframe_times) do
+		if kt > t then break end
+		snapped = kt
+	end
+	return snapped
+end
+
+-- TODO RENAME excerpt
+local function excerpt_snap_to_next_keyframe(t)
+	for _, kt in ipairs(keyframe_times) do
+		if kt >= t then
+			return kt
+		end
+	end
+
+	-- if end is not marked, use end of file
+	if not t then
+		t = tonumber(mp.get_property_native("length"))
+	end
+
+	return t
+end
+
 function excerpt_mark_begin_handler() 
-	pt = mp.get_property_native("playback-time")
+	local pt = mp.get_property_native("playback-time")
 	if pt == nil or pt == "none" then
 		pt = 0.0
+	else
+        pt = excerpt_snap_to_previous_keyframe(pt)
 	end
 
     local all_chapters = mp.get_property_native("chapter-list")
@@ -90,9 +174,11 @@ function excerpt_mark_begin_handler()
  end
 
 function excerpt_mark_end_handler() 
-	pt = mp.get_property_native("playback-time")
+	local pt = mp.get_property_native("playback-time")
 	if pt == nil or pt == "none" then
-		pt = 0.0
+		pt = mp.get_property_native("length")
+    else
+        pt = excerpt_snap_to_next_keyframe(pt)
 	end
 
     local all_chapters = mp.get_property_native("chapter-list")
@@ -138,11 +224,18 @@ end
 
 function excerpt_write_handler() 
 	if excerpt_begin == excerpt_end then
-		message = "excerpt_write: not writing because begin == end == " .. excerpt_begin
+		message = "excerpt_write: not writing because IN and OUT are equals"
 		mp.osd_message(message, 3)
 		return
 	end
- 	
+
+	if keyframes_status == "loading" then
+		mp.osd_message("ffprobe analysis still running: retry later...", 3)
+		return
+	elseif keyframes_status ~= "ready" then
+		mp.osd_message("ffprobe analysis NOT AVAILABLE: " .. keyframes_status, 3)
+	end
+
 	dstname = get_destination_filename()
 	duration = excerpt_end - excerpt_begin
 
@@ -181,10 +274,10 @@ function excerpt_write_handler()
 	end
 
 	-- set input file and cut options
-	table.insert(cmd["args"], "-i")
-	table.insert(cmd["args"], tostring(srcpath))
 	table.insert(cmd["args"], "-ss")
 	table.insert(cmd["args"], tostring(excerpt_begin))
+	table.insert(cmd["args"], "-i")
+	table.insert(cmd["args"], tostring(srcpath))
 	table.insert(cmd["args"], "-t")
 	table.insert(cmd["args"], tostring(duration))
 
@@ -237,7 +330,8 @@ function os.capture(cmd, raw)
 end
 
 function excerpt_on_loaded()
-	mp.osd_message("excerpt: use i and o to set IN and OUT points.", 3)
+	excerpt_load_keyframes()
+	mp.osd_message("excerpt: \"i\" = IN, \"o\" = OUT, \"e\" = ENCODING, \"x\" = EXPORT", 3)
 
 	local operating_system = string.lower(os.capture("uname"))
 	installed_gpus = string.lower(os.capture("lspci -k | grep -E 'VGA|3D|Display'"))
@@ -259,7 +353,16 @@ function excerpt_on_loaded()
 
 end
 
+-- terminate ffprobe async command on mpv close
+function excerpt_on_shutdown()
+	if ffprobe_command_id then
+		mp.abort_async_command(ffprobe_command_id)
+		ffprobe_command_id = nil
+	end
+end
+
 mp.register_event("file-loaded", excerpt_on_loaded)
+mp.register_event("shutdown", excerpt_on_shutdown)
 
 -- key bindings
 
