@@ -84,7 +84,8 @@ local function excerpt_load_keyframes()
 		return
 	end
 
-	ffprobe_command_id = mp.command_native_async({
+	local command_id
+	command_id = mp.command_native_async({
 		name = "subprocess",
 		args = {
 			"ffprobe", "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
@@ -95,6 +96,8 @@ local function excerpt_load_keyframes()
 		capture_stderr = true,
 		playback_only = false
 	}, function(success, res, err)
+		-- called even after an abort: ignore the result if it belongs to a previous file
+		if command_id ~= ffprobe_command_id then return end
 		ffprobe_command_id = nil
 
 		if not success or not res or res.status ~= 0 or not res.stdout then
@@ -126,6 +129,7 @@ local function excerpt_load_keyframes()
 		mp.osd_message("ffprobe: "  .. keyframes_status, 3)
 		mp.msg.log("info", "excerpt: loaded " .. #keyframe_times .. " keyframe")
 	end)
+	ffprobe_command_id = command_id
 end
 
 local function excerpt_snap_to_previous_keyframe(t)
@@ -378,6 +382,9 @@ function excerpt_on_loaded()
 	local operating_system = string.lower(os.capture("uname"))
 	installed_gpus = string.lower(os.capture("lspci -k | grep -E 'VGA|3D|Display'"))
 
+	-- start from an empty list, or profiles would be duplicated at every loaded file
+	ffmpeg_profiles = {}
+
 	-- Set GPU profiles
 	if operating_system == "darwin" then
 		table.insert(ffmpeg_profiles, {"ACCURATE (MacOS GPU)", "-c:v", "h264_videotoolbox", "-b:v", "10000k", "-c:a", "aac", ".mp4"})
@@ -395,16 +402,21 @@ function excerpt_on_loaded()
 
 end
 
--- terminate ffprobe async command on mpv close
-function excerpt_on_shutdown()
+-- terminate ffprobe async command and forget markers when a file is unloaded (next file or mpv close)
+function excerpt_on_end_file()
 	if ffprobe_command_id then
 		mp.abort_async_command(ffprobe_command_id)
 		ffprobe_command_id = nil
 	end
+
+	keyframe_times = {}
+	keyframes_status = "idle"
+	marked_begin, marked_end = nil, nil
+	excerpt_begin, excerpt_end = 0.0, 0.0
 end
 
 mp.register_event("file-loaded", excerpt_on_loaded)
-mp.register_event("shutdown", excerpt_on_shutdown)
+mp.register_event("end-file", excerpt_on_end_file)
 
 -- key bindings
 
