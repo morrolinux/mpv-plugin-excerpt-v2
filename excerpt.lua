@@ -141,7 +141,6 @@ local function excerpt_snap_to_previous_keyframe(t)
 	return snapped
 end
 
--- TODO RENAME excerpt
 local function excerpt_snap_to_next_keyframe(t)
 	for _, kt in ipairs(keyframe_times) do
 		if kt >= t then
@@ -249,6 +248,46 @@ encoding = true
 ffmpeg_profiles = {}
 export_profile_idx = 1
 
+-- last selected profile remembered by name: index unreliable on GPU detection changes
+state_path = nil
+
+-- "~~state/" needs mpv >= 0.36
+for _, prefix in ipairs({"~~state/", "~~home/"}) do
+	local dir = mp.command_native({"expand-path", prefix})
+	if dir and dir ~= "" then
+		state_path = utils.join_path(dir, "excerpt.state.json")
+		break
+	end
+end
+
+local function excerpt_load_state()
+	local file = state_path and io.open(state_path, "r")
+	if not file then return {} end
+	local state = utils.parse_json(file:read("*a") or "")
+	file:close()
+	return type(state) == "table" and state or {}
+end
+
+local function excerpt_save_state(state)
+	if not state_path then return end
+
+	local json = utils.format_json(state)
+	local file, err = io.open(state_path, "w")
+	if not file then
+		local dir = utils.split_path(state_path)
+		mp.command_native({name = "subprocess", args = {"mkdir", "-p", dir}, playback_only = false})
+		file, err = io.open(state_path, "w")
+	end
+	if not file then
+		mp.msg.log("warn", "excerpt: can't save state: " .. tostring(err))
+		return
+	end
+	file:write(json)
+	file:close()
+end
+
+local saved_profile = excerpt_load_state().profile
+
 function get_destination_filename()	
 	srcname   = mp.get_property_native("filename")
 	local srcnamene = mp.get_property_native("filename/no-ext")	
@@ -259,10 +298,15 @@ function get_destination_filename()
 	return tostring(srcpath .. ".excerpt_" .. excerpt_begin .. "-" .. excerpt_end)
 end
 
+function excerpt_profile_message() 
+	return "Export profile: " .. (ffmpeg_profiles[export_profile_idx][1] or "unknown")
+end
+
 function excerpt_encoding_toggle_handler() 
 	export_profile_idx = (export_profile_idx % #ffmpeg_profiles) + 1
 	excerpt_update_markers()
-	mp.osd_message("Export profile: " .. ffmpeg_profiles[export_profile_idx][1], 3)
+	excerpt_save_state({profile = ffmpeg_profiles[export_profile_idx][1]})
+	mp.osd_message(excerpt_profile_message(), 3)
 end
 
 function excerpt_write_handler() 
@@ -377,7 +421,6 @@ end
 
 function excerpt_on_loaded()
 	excerpt_load_keyframes()
-	mp.osd_message("excerpt: \"i\" = IN, \"o\" = OUT, \"e\" = ENCODING, \"x\" = EXPORT", 3)
 
 	local operating_system = string.lower(os.capture("uname"))
 	installed_gpus = string.lower(os.capture("lspci -k | grep -E 'VGA|3D|Display'"))
@@ -400,6 +443,15 @@ function excerpt_on_loaded()
 	table.insert(ffmpeg_profiles, {"ACCURATE (CPU)", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", ".mp4"})
 	table.insert(ffmpeg_profiles, {"FAST", "-c:v", "copy", "-c:a", "copy", "."})
 
+	-- restore the last session's profile
+	for idx, profile in ipairs(ffmpeg_profiles) do
+		if profile[1] == saved_profile then
+			export_profile_idx = idx
+		end
+	end
+	saved_profile = nil
+
+	mp.osd_message("excerpt: \"i\" = IN, \"o\" = OUT, \"e\" = ENCODING, \"x\" = EXPORT\n" .. excerpt_profile_message(), 3)
 end
 
 -- terminate ffprobe async command and forget markers when a file is unloaded (next file or mpv close)

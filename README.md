@@ -25,6 +25,8 @@ This fork of the [original project](https://github.com/lvml/mpv-plugin-excerpt) 
 |**ACCURATE (CPU)**|Encoding through CPU (alway supported), video cut exactly on markers|
 |**ACCURATE (GPU)**|Encoding through GPU (if supported, much faster than CPU), video cut exactly on markers|
 
+The last selected profile is remembered in `excerpt.state.json`, stored in `~/.local/state/mpv/` (mpv 0.36 or later) or in `~/.config/mpv/` (older versions). Delete it to go back to the default profile.
+
 ## Installation
 
 Nothing special, copy the `excerpt.lua` script in the mpv scripts folder.
